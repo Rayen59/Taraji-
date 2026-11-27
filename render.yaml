@@ -4,10 +4,10 @@ services:
     runtime: node
     plan: free
     buildCommand: npm install --include=dev --legacy-peer-deps && npm run build
-    startCommand: npm start
+    startCommand: node --experimental-strip-types server.ts
     envVars:
       - key: NODE_VERSION
-        value: 22.14.0
+        value: 22.20.0
       - key: NODE_ENV
         value: production
       - key: JWT_SECRET
