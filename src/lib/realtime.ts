@@ -5,8 +5,10 @@ type EventHandler = (payload: unknown) => void;
 class TarajiRealtimeClient {
   private ws: WebSocket | null = null;
   private listeners = new Map<string, Set<EventHandler>>();
-  private reconnectDelay = 800;
+  private reconnectDelay = 1200;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private failedAttempts = 0;
   private started = false;
   private clientId: string | null = null;
 
@@ -37,8 +39,25 @@ class TarajiRealtimeClient {
     return `${protocol}//${window.location.host}/ws`;
   }
 
+  private startFastPollingFallback(): void {
+    if (this.pollTimer) return;
+    this.pollTimer = setInterval(() => {
+      this.emitLocal('ws:poll', { ok: true });
+    }, 2500);
+  }
+
+  private stopFastPollingFallback(): void {
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+  }
+
   private connect(): void {
-    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+    if (
+      this.ws &&
+      (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)
+    ) {
       return;
     }
 
@@ -47,7 +66,9 @@ class TarajiRealtimeClient {
       this.ws = ws;
 
       ws.onopen = () => {
-        this.reconnectDelay = 800;
+        this.failedAttempts = 0;
+        this.reconnectDelay = 1200;
+        this.stopFastPollingFallback();
         const token = getAuthToken();
         if (token) {
           this.send('auth:identify', { token });
@@ -70,7 +91,12 @@ class TarajiRealtimeClient {
       };
 
       ws.onclose = () => {
+        this.failedAttempts += 1;
         this.emitLocal('ws:connected', { connected: false });
+        // On serverless hosts like Vercel where WS isn't supported, enable fast HTTP polling
+        if (this.failedAttempts >= 2) {
+          this.startFastPollingFallback();
+        }
         this.scheduleReconnect();
       };
 
@@ -78,6 +104,7 @@ class TarajiRealtimeClient {
         ws.close();
       };
     } catch {
+      this.startFastPollingFallback();
       this.scheduleReconnect();
     }
   }
@@ -86,7 +113,7 @@ class TarajiRealtimeClient {
     if (this.reconnectTimer) return;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
-      this.reconnectDelay = Math.min(5000, Math.round(this.reconnectDelay * 1.5));
+      this.reconnectDelay = Math.min(15000, Math.round(this.reconnectDelay * 1.5));
       this.connect();
     }, this.reconnectDelay);
   }

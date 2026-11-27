@@ -24,6 +24,13 @@ import type {
   UserProfile,
 } from './types.ts';
 
+const DEFAULT_TICKER: TickerConfig = {
+  enabled: true,
+  text: "Pour toujours Taraji ⚫🟡🔴 · Bienvenue sur le direct officiel de l'Espérance Sportive de Tunis · Sang et Or depuis 1919",
+  speedSeconds: 20,
+  direction: 'left',
+};
+
 export default function App() {
   const [activeSection, setActiveSection] = useState<NavSection>('accueil');
   const [user, setUser] = useState<UserProfile | null>(null);
@@ -39,37 +46,46 @@ export default function App() {
   const [articles, setArticles] = useState<NewsArticle[]>([]);
   const [matches, setMatches] = useState<PublicMatch[]>([]);
   const [lives, setLives] = useState<LiveRoom[]>([]);
-  const [ticker, setTicker] = useState<TickerConfig>({
-    enabled: true,
-    text: "Pour toujours Taraji ⚫🟡🔴 · Bienvenue sur le direct officiel de l'Espérance Sportive de Tunis · Sang et Or depuis 1919",
-    speedSeconds: 20,
-    direction: 'left',
-  });
+  const [ticker, setTicker] = useState<TickerConfig>(DEFAULT_TICKER);
   const [archives, setArchives] = useState<ArchiveItem[]>([]);
   const [communityFeed, setCommunityFeed] = useState<CommentItem[]>([]);
   const [loading, setLoading] = useState(true);
 
   const loadAllData = useCallback(async () => {
     try {
-      const [statsRes, newsRes, matchesRes, livesRes, tickerRes, archivesRes, feedRes] =
-        await Promise.all([
-          api.getStats(),
-          api.getNews(),
-          api.getMatches(),
-          api.getLives(),
-          api.getTicker(),
-          api.getArchives(),
-          api.getCommunityFeed(),
-        ]);
-      setStats(statsRes);
-      setArticles(newsRes.articles);
-      setMatches(matchesRes.matches);
-      setLives(livesRes.lives);
-      setTicker(tickerRes.ticker);
-      setArchives(archivesRes.archives);
-      setCommunityFeed(feedRes.feed);
-    } catch {
-      // keep existing state on transient error
+      const results = await Promise.allSettled([
+        api.getStats(),
+        api.getNews(),
+        api.getMatches(),
+        api.getLives(),
+        api.getTicker(),
+        api.getArchives(),
+        api.getCommunityFeed(),
+      ]);
+
+      const [statsRes, newsRes, matchesRes, livesRes, tickerRes, archivesRes, feedRes] = results;
+
+      if (statsRes.status === 'fulfilled' && statsRes.value && typeof statsRes.value.memberCount === 'number') {
+        setStats(statsRes.value);
+      }
+      if (newsRes.status === 'fulfilled' && Array.isArray(newsRes.value?.articles)) {
+        setArticles(newsRes.value.articles);
+      }
+      if (matchesRes.status === 'fulfilled' && Array.isArray(matchesRes.value?.matches)) {
+        setMatches(matchesRes.value.matches);
+      }
+      if (livesRes.status === 'fulfilled' && Array.isArray(livesRes.value?.lives)) {
+        setLives(livesRes.value.lives);
+      }
+      if (tickerRes.status === 'fulfilled' && tickerRes.value?.ticker && typeof tickerRes.value.ticker.text === 'string') {
+        setTicker(tickerRes.value.ticker);
+      }
+      if (archivesRes.status === 'fulfilled' && Array.isArray(archivesRes.value?.archives)) {
+        setArchives(archivesRes.value.archives);
+      }
+      if (feedRes.status === 'fulfilled' && Array.isArray(feedRes.value?.feed)) {
+        setCommunityFeed(feedRes.value.feed);
+      }
     } finally {
       setLoading(false);
     }
@@ -85,10 +101,10 @@ export default function App() {
         ticker?: TickerConfig;
         lives?: LiveRoom[];
       };
-      if (data.stats) setStats(data.stats);
-      if (data.matches) setMatches(data.matches);
-      if (data.ticker) setTicker(data.ticker);
-      if (data.lives) setLives(data.lives);
+      if (data?.stats && typeof data.stats.memberCount === 'number') setStats(data.stats);
+      if (Array.isArray(data?.matches)) setMatches(data.matches);
+      if (data?.ticker && typeof data.ticker.text === 'string') setTicker(data.ticker);
+      if (Array.isArray(data?.lives)) setLives(data.lives);
     });
 
     const offMatches = realtime.on('matches:updated', (payload) => {
@@ -98,7 +114,7 @@ export default function App() {
     });
 
     const offTicker = realtime.on('ticker:updated', (payload) => {
-      if (payload && typeof payload === 'object') {
+      if (payload && typeof (payload as TickerConfig).text === 'string') {
         setTicker(payload as TickerConfig);
       }
     });
@@ -111,7 +127,7 @@ export default function App() {
 
     const offLiveParticipants = realtime.on('live:participants', (payload) => {
       const data = payload as { liveId?: string; participants?: LiveParticipant[] };
-      if (!data.liveId || !Array.isArray(data.participants)) return;
+      if (!data?.liveId || !Array.isArray(data.participants)) return;
       setLives((prev) =>
         prev.map((live) =>
           live.id === data.liveId ? { ...live, participants: data.participants! } : live
@@ -132,21 +148,40 @@ export default function App() {
     });
 
     const offStats = realtime.on('stats:updated', (payload) => {
-      if (payload && typeof payload === 'object') {
+      if (payload && typeof (payload as PlatformStats).memberCount === 'number') {
         setStats(payload as PlatformStats);
       }
     });
 
     const offNews = realtime.on('news:updated', () => {
-      api.getNews().then((res) => setArticles(res.articles)).catch(() => {});
+      api
+        .getNews()
+        .then((res) => {
+          if (Array.isArray(res?.articles)) setArticles(res.articles);
+        })
+        .catch(() => {});
     });
 
     const offArchives = realtime.on('archives:updated', () => {
-      api.getArchives().then((res) => setArchives(res.archives)).catch(() => {});
+      api
+        .getArchives()
+        .then((res) => {
+          if (Array.isArray(res?.archives)) setArchives(res.archives);
+        })
+        .catch(() => {});
     });
 
     const offCommunity = realtime.on('community:updated', () => {
-      api.getCommunityFeed().then((res) => setCommunityFeed(res.feed)).catch(() => {});
+      api
+        .getCommunityFeed()
+        .then((res) => {
+          if (Array.isArray(res?.feed)) setCommunityFeed(res.feed);
+        })
+        .catch(() => {});
+    });
+
+    const offPoll = realtime.on('ws:poll', () => {
+      loadAllData();
     });
 
     return () => {
@@ -160,13 +195,14 @@ export default function App() {
       offNews();
       offArchives();
       offCommunity();
+      offPoll();
     };
-  }, []);
+  }, [loadAllData]);
 
   useEffect(() => {
     api
       .me()
-      .then((res) => setUser(res.user))
+      .then((res) => setUser(res?.user ?? null))
       .catch(() => setUser(null))
       .finally(() => {
         loadAllData();
@@ -179,19 +215,21 @@ export default function App() {
   };
 
   const handleAuthenticated = async (loggedUser: UserProfile, memberCount: number) => {
-    setUser(loggedUser);
-    setStats((prev) => ({ ...prev, memberCount }));
+    setUser(loggedUser ?? null);
+    if (typeof memberCount === 'number') {
+      setStats((prev) => ({ ...prev, memberCount }));
+    }
     await loadAllData();
   };
 
   const handleLogout = async () => {
-    await api.logout();
+    await api.logout().catch(() => {});
     setUser(null);
     await loadAllData();
   };
 
   const handleFavoriteChanged = (favorites: UserProfile['favorites']) => {
-    setUser((prev) => (prev ? { ...prev, favorites } : null));
+    setUser((prev) => (prev ? { ...prev, favorites: Array.isArray(favorites) ? favorites : [] } : null));
   };
 
   const handleHistoryRecorded = (
@@ -202,7 +240,9 @@ export default function App() {
     api
       .recordHistory(itemType, itemId, title)
       .then((res) => {
-        setUser((prev) => (prev ? { ...prev, history: res.history } : null));
+        setUser((prev) =>
+          prev ? { ...prev, history: Array.isArray(res?.history) ? res.history : [] } : null
+        );
       })
       .catch(() => {});
   };

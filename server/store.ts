@@ -123,7 +123,9 @@ export interface TarajiDatabase {
   comments: StoredComment[];
 }
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const DATA_DIR = process.env.VERCEL
+  ? path.join('/tmp', 'taraji-data')
+  : path.resolve(process.cwd(), 'data');
 const DB_FILE = path.join(DATA_DIR, 'taraji-db.json');
 
 // Pre-computed bcrypt hash for the requested initial administrator account (admin123@gmail.com)

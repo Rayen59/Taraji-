@@ -54,6 +54,11 @@ async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T
     credentials: 'include',
   });
 
+  const contentType = response.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    throw new Error('Réponse invalide du serveur.');
+  }
+
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
     throw new Error(typeof data.error === 'string' ? data.error : 'Une erreur est survenue.');
