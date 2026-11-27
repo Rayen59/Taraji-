@@ -1,0 +1,6 @@
+{
+  "name": "TARAJI — Espérance Sportive de Tunis",
+  "description": "Application web officielle dédiée à l'Espérance Sportive de Tunis : actualités, Chaîne Taraji en direct, archives historiques et communauté Sang et Or.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
