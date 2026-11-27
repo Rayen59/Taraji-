@@ -11,11 +11,22 @@
 }
 
 @layer base {
-  html {
+  html,
+  body {
     background-color: #000000;
     color: #ffffff;
     font-family: var(--font-sans);
+    overflow-x: clip;
+    width: 100%;
+    max-width: 100%;
+    scrollbar-gutter: stable;
     scroll-behavior: smooth;
+  }
+
+  #root {
+    width: 100%;
+    max-width: 100%;
+    overflow-x: clip;
   }
 
   @media (prefers-reduced-motion: reduce) {

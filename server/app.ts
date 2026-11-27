@@ -7,6 +7,7 @@ import express, { type Request, type Response } from 'express';
 import multer from 'multer';
 import {
   broadcastEvent,
+  broadcastLivePresence,
   getPublicLivesPayload,
   getPublicMatchesPayload,
   getStatsPayload,
@@ -96,6 +97,30 @@ function isValidImagePathOrUrl(raw: string): string | null {
   return validateExternalHttpUrl(trimmed);
 }
 
+function normalizeEmbedStreamUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'youtu.be') {
+      const videoId = parsed.pathname.replace(/^\//, '').split('/')[0];
+      if (videoId) return `https://www.youtube.com/embed/${videoId}?autoplay=1`;
+    }
+    if (host.includes('youtube.com')) {
+      if (parsed.pathname === '/watch') {
+        const v = parsed.searchParams.get('v');
+        if (v) return `https://www.youtube.com/embed/${v}?autoplay=1`;
+      }
+      if (parsed.pathname.startsWith('/live/')) {
+        const liveId = parsed.pathname.split('/live/')[1]?.split('/')[0];
+        if (liveId) return `https://www.youtube.com/embed/${liveId}?autoplay=1`;
+      }
+    }
+  } catch {
+    // keep rawUrl if not special
+  }
+  return rawUrl;
+}
+
 export function createApp() {
   const app = express();
   app.set('trust proxy', 1);
@@ -123,11 +148,9 @@ export function createApp() {
   app.use(express.json({ limit: '2mb' }));
   app.use(extractAuth);
 
-  // Ensure initial blank DB exists
   loadDb();
   ensureUploadDir();
 
-  // Confined upload serving route
   app.get('/uploads/archives/:filename', (req: Request, res: Response) => {
     const rawName = String(req.params.filename || '');
     if (!/^[a-zA-Z0-9._-]+$/.test(rawName)) {
@@ -142,12 +165,11 @@ export function createApp() {
     res.sendFile(targetPath);
   });
 
-  // Public stats
   app.get('/api/stats', (_req: Request, res: Response) => {
     res.json(getStatsPayload());
   });
 
-  // Auth: Register
+  // Auth
   app.post('/api/auth/register', async (req: Request, res: Response) => {
     const { name, email, password } = req.body ?? {};
     const cleanName = typeof name === 'string' ? name.trim() : '';
@@ -202,7 +224,6 @@ export function createApp() {
     });
   });
 
-  // Auth: Login
   app.post('/api/auth/login', async (req: Request, res: Response) => {
     const { email, password } = req.body ?? {};
     const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
@@ -240,13 +261,11 @@ export function createApp() {
     });
   });
 
-  // Auth: Logout
   app.post('/api/auth/logout', (req: Request, res: Response) => {
     clearSessionCookie(req, res);
     res.json({ ok: true });
   });
 
-  // Auth: Me
   app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res: Response) => {
     const db = loadDb();
     const user = db.users.find((u) => u.id === req.auth!.userId);
@@ -257,7 +276,7 @@ export function createApp() {
     res.json({ user: sanitizeUserResponse(user) });
   });
 
-  // News: Public list
+  // News
   app.get('/api/news', (req: AuthenticatedRequest, res: Response) => {
     const db = loadDb();
     const userId = req.auth?.userId;
@@ -284,7 +303,6 @@ export function createApp() {
     res.json({ articles });
   });
 
-  // News: Admin create
   app.post(
     '/api/news',
     requireAdmin,
@@ -342,7 +360,6 @@ export function createApp() {
     }
   );
 
-  // News: Admin update
   app.put('/api/news/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
     const db = loadDb();
     const article = db.news.find((n) => n.id === req.params.id);
@@ -384,7 +401,6 @@ export function createApp() {
     res.json({ ok: true });
   });
 
-  // News: Admin delete
   app.delete('/api/news/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
     const db = loadDb();
     const index = db.news.findIndex((n) => n.id === req.params.id);
@@ -402,7 +418,6 @@ export function createApp() {
     res.json({ ok: true });
   });
 
-  // News: Like toggle
   app.post('/api/news/:id/like', requireAuth, (req: AuthenticatedRequest, res: Response) => {
     const db = loadDb();
     const article = db.news.find((n) => n.id === req.params.id);
@@ -422,7 +437,6 @@ export function createApp() {
     res.json({ likeCount: article.likes.length, likedByMe: idx === -1 });
   });
 
-  // News: Comment
   app.post('/api/news/:id/comments', requireAuth, (req: AuthenticatedRequest, res: Response) => {
     const db = loadDb();
     const article = db.news.find((n) => n.id === req.params.id);
@@ -452,18 +466,16 @@ export function createApp() {
     res.status(201).json({ comment });
   });
 
-  // Matches: Public schedule
+  // Matches
   app.get('/api/matches', (_req: Request, res: Response) => {
     res.json({ matches: getPublicMatchesPayload() });
   });
 
-  // Matches: Admin full list
   app.get('/api/admin/matches', requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
     const db = loadDb();
     res.json({ matches: db.matches });
   });
 
-  // Matches: Admin create
   app.post(
     '/api/matches',
     requireAdmin,
@@ -547,7 +559,6 @@ export function createApp() {
     }
   );
 
-  // Matches: Admin full update
   app.put(
     '/api/matches/:id',
     requireAdmin,
@@ -628,7 +639,6 @@ export function createApp() {
     }
   );
 
-  // Matches: Ultra-fast live score/time sync endpoint
   app.patch('/api/matches/:id/score', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
     const db = loadDb();
     const match = db.matches.find((m) => m.id === req.params.id);
@@ -656,7 +666,6 @@ export function createApp() {
     res.json({ match });
   });
 
-  // Matches: Admin delete
   app.delete('/api/matches/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
     const db = loadDb();
     const index = db.matches.findIndex((m) => m.id === req.params.id);
@@ -671,7 +680,6 @@ export function createApp() {
     res.json({ ok: true });
   });
 
-  // Chaîne Taraji server-side stream embed wrapper
   app.get('/api/matches/:id/embed', (req: Request, res: Response) => {
     const db = loadDb();
     const match = db.matches.find((m) => m.id === req.params.id);
@@ -688,7 +696,20 @@ body{margin:0;background:#050505;color:#a3a3a3;font-family:sans-serif;display:fl
       res.status(400).send('Flux invalide');
       return;
     }
-    const escapedUrl = escapeHtml(safeUrl);
+
+    // Native video player for direct mp4/webm streams
+    if (/\.(mp4|webm|ogg)(\?.*)?$/i.test(safeUrl)) {
+      const escapedUrl = escapeHtml(safeUrl);
+      res.status(200).setHeader('Content-Type', 'text/html; charset=utf-8').send(`<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><style>
+html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden;}
+video{width:100%;height:100%;object-fit:contain;background:#000;}
+</style></head><body><video src="${escapedUrl}" controls autoplay playsinline></video></body></html>`);
+      return;
+    }
+
+    const normalizedUrl = normalizeEmbedStreamUrl(safeUrl);
+    const escapedUrl = escapeHtml(normalizedUrl);
     const escapedSource = escapeHtml(match.sourceName);
     res.status(200).setHeader('Content-Type', 'text/html; charset=utf-8').send(`<!doctype html>
 <html lang="fr">
@@ -706,7 +727,6 @@ body{margin:0;background:#050505;color:#a3a3a3;font-family:sans-serif;display:fl
     allow="autoplay; fullscreen; encrypted-media; picture-in-picture"
     allowfullscreen
     referrerpolicy="no-referrer"
-    sandbox="allow-scripts allow-same-origin allow-forms allow-presentation"
     title="Diffusion ${escapedSource}"
   ></iframe>
 </body>
@@ -739,7 +759,7 @@ body{margin:0;background:#050505;color:#a3a3a3;font-family:sans-serif;display:fl
     res.json({ ticker: db.ticker });
   });
 
-  // Live Rooms
+  // Live Rooms & REST Moderation Endpoints (works identically on WS & Serverless)
   app.get('/api/lives', (_req: Request, res: Response) => {
     res.json({ lives: getPublicLivesPayload() });
   });
@@ -767,10 +787,28 @@ body{margin:0;background:#050505;color:#a3a3a3;font-family:sans-serif;display:fl
       createdAt: new Date().toISOString(),
     };
     db.lives.unshift(live);
+    // Auto-add admin creator as participant with open mic
+    db.liveParticipants.push({
+      clientId: `http-${req.auth!.userId}`,
+      liveId: live.id,
+      userId: req.auth!.userId,
+      name: req.auth!.name,
+      role: req.auth!.role,
+      isGuest: false,
+      micEnabled: true,
+      handRaised: false,
+      joinedAt: new Date().toISOString(),
+    });
     saveDb(db);
     broadcastEvent('lives:updated', getPublicLivesPayload());
     broadcastEvent('stats:updated', getStatsPayload());
-    res.status(201).json({ live });
+    res.status(201).json({
+      live: {
+        ...live,
+        participants: db.liveParticipants.filter((p) => p.liveId === live.id),
+        messages: [],
+      },
+    });
   });
 
   app.put('/api/lives/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
@@ -807,11 +845,189 @@ body{margin:0;background:#050505;color:#a3a3a3;font-family:sans-serif;display:fl
     }
     const [removed] = db.lives.splice(index, 1);
     db.liveMessages = db.liveMessages.filter((m) => m.liveId !== removed.id);
+    db.liveParticipants = db.liveParticipants.filter((p) => p.liveId !== removed.id);
     saveDb(db);
     broadcastEvent('lives:updated', getPublicLivesPayload());
     broadcastEvent('stats:updated', getStatsPayload());
     res.json({ ok: true });
   });
+
+  app.post('/api/lives/:id/join', (req: AuthenticatedRequest, res: Response) => {
+    const db = loadDb();
+    const live = db.lives.find((l) => l.id === req.params.id && l.isActive);
+    if (!live) {
+      res.status(404).json({ error: 'Live introuvable.' });
+      return;
+    }
+    const userId = req.auth?.userId || `guest-${crypto.randomUUID().slice(0, 8)}`;
+    const isAdmin = req.auth?.role === 'ADMIN';
+    const existing = db.liveParticipants.find(
+      (p) => p.liveId === live.id && p.userId === userId
+    );
+    if (!existing) {
+      db.liveParticipants.push({
+        clientId: `http-${userId}`,
+        liveId: live.id,
+        userId,
+        name: req.auth?.name || 'Supporter invité',
+        role: req.auth?.role || 'USER',
+        isGuest: !req.auth,
+        // All non-admin users start muted by default
+        micEnabled: isAdmin ? true : !live.allMutedByDefault,
+        handRaised: false,
+        joinedAt: new Date().toISOString(),
+      });
+      saveDb(db);
+    }
+    broadcastLivePresence(live.id);
+    res.json({
+      participants: db.liveParticipants.filter((p) => p.liveId === live.id),
+      myUserId: userId,
+    });
+  });
+
+  app.post('/api/lives/:id/leave', (req: AuthenticatedRequest, res: Response) => {
+    const db = loadDb();
+    const liveId = String(req.params.id);
+    const userId = req.auth?.userId || (typeof req.body?.guestUserId === 'string' ? req.body.guestUserId : '');
+    if (userId) {
+      db.liveParticipants = db.liveParticipants.filter(
+        (p) => !(p.liveId === liveId && p.userId === userId)
+      );
+      saveDb(db);
+      broadcastLivePresence(liveId);
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/lives/:id/hand', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const db = loadDb();
+    const liveId = String(req.params.id);
+    const participant = db.liveParticipants.find(
+      (p) => p.liveId === liveId && p.userId === req.auth!.userId
+    );
+    if (!participant) {
+      res.status(404).json({ error: 'Rejoignez le Live avant de lever la main.' });
+      return;
+    }
+    participant.handRaised = Boolean(req.body?.raised);
+    saveDb(db);
+    broadcastLivePresence(liveId);
+    res.json({ participants: db.liveParticipants.filter((p) => p.liveId === liveId) });
+  });
+
+  app.post('/api/lives/:id/chat', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const db = loadDb();
+    const live = db.lives.find((l) => l.id === req.params.id && l.isActive);
+    if (!live) {
+      res.status(404).json({ error: 'Live introuvable.' });
+      return;
+    }
+    const text = typeof req.body?.text === 'string' ? req.body.text.trim().slice(0, 350) : '';
+    if (!text) {
+      res.status(400).json({ error: 'Message vide.' });
+      return;
+    }
+    const msg = {
+      id: `lmsg-${crypto.randomUUID().slice(0, 8)}`,
+      liveId: live.id,
+      userId: req.auth!.userId,
+      userName: req.auth!.name,
+      userRole: req.auth!.role,
+      text,
+      createdAt: new Date().toISOString(),
+    };
+    db.liveMessages.push(msg);
+    if (db.liveMessages.length > 250) {
+      db.liveMessages = db.liveMessages.slice(-200);
+    }
+    saveDb(db);
+    broadcastEvent('live:chat_message', msg);
+    res.status(201).json({ message: msg });
+  });
+
+  app.post(
+    '/api/lives/:id/admin/mic',
+    requireAdmin,
+    (req: AuthenticatedRequest, res: Response) => {
+      const db = loadDb();
+      const liveId = String(req.params.id);
+      const targetUserId = typeof req.body?.targetUserId === 'string' ? req.body.targetUserId : '';
+      const participant = db.liveParticipants.find(
+        (p) => p.liveId === liveId && p.userId === targetUserId
+      );
+      if (!participant || participant.isGuest) {
+        res.status(404).json({ error: 'Participant introuvable.' });
+        return;
+      }
+      participant.micEnabled = Boolean(req.body?.micEnabled);
+      if (participant.micEnabled) {
+        participant.handRaised = false;
+      }
+      saveDb(db);
+      broadcastLivePresence(liveId);
+      res.json({ participants: db.liveParticipants.filter((p) => p.liveId === liveId) });
+    }
+  );
+
+  app.post(
+    '/api/lives/:id/admin/hand',
+    requireAdmin,
+    (req: AuthenticatedRequest, res: Response) => {
+      const db = loadDb();
+      const liveId = String(req.params.id);
+      const targetUserId = typeof req.body?.targetUserId === 'string' ? req.body.targetUserId : '';
+      const accept = Boolean(req.body?.accept);
+      const participant = db.liveParticipants.find(
+        (p) => p.liveId === liveId && p.userId === targetUserId
+      );
+      if (!participant || participant.isGuest) {
+        res.status(404).json({ error: 'Participant introuvable.' });
+        return;
+      }
+      participant.handRaised = false;
+      participant.micEnabled = accept;
+      saveDb(db);
+      broadcastLivePresence(liveId);
+      res.json({ participants: db.liveParticipants.filter((p) => p.liveId === liveId) });
+    }
+  );
+
+  app.post(
+    '/api/lives/:id/admin/mute-all',
+    requireAdmin,
+    (req: AuthenticatedRequest, res: Response) => {
+      const db = loadDb();
+      const liveId = String(req.params.id);
+      for (const p of db.liveParticipants) {
+        if (p.liveId === liveId && p.role !== 'ADMIN') {
+          p.micEnabled = false;
+          p.handRaised = false;
+        }
+      }
+      saveDb(db);
+      broadcastLivePresence(liveId);
+      res.json({ participants: db.liveParticipants.filter((p) => p.liveId === liveId) });
+    }
+  );
+
+  app.post(
+    '/api/lives/:id/admin/unmute-all',
+    requireAdmin,
+    (req: AuthenticatedRequest, res: Response) => {
+      const db = loadDb();
+      const liveId = String(req.params.id);
+      for (const p of db.liveParticipants) {
+        if (p.liveId === liveId && !p.isGuest) {
+          p.micEnabled = true;
+          p.handRaised = false;
+        }
+      }
+      saveDb(db);
+      broadcastLivePresence(liveId);
+      res.json({ participants: db.liveParticipants.filter((p) => p.liveId === liveId) });
+    }
+  );
 
   // Archives
   app.get('/api/archives', (req: AuthenticatedRequest, res: Response) => {
@@ -980,7 +1196,6 @@ body{margin:0;background:#050505;color:#a3a3a3;font-family:sans-serif;display:fl
     }
   );
 
-  // Comments: Delete
   app.delete('/api/comments/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
     const db = loadDb();
     const index = db.comments.findIndex((c) => c.id === req.params.id);
@@ -1001,7 +1216,6 @@ body{margin:0;background:#050505;color:#a3a3a3;font-family:sans-serif;display:fl
     res.json({ ok: true });
   });
 
-  // Community Feed
   app.get('/api/community/feed', (_req: Request, res: Response) => {
     const db = loadDb();
     const feed = [...db.comments]
@@ -1024,7 +1238,6 @@ body{margin:0;background:#050505;color:#a3a3a3;font-family:sans-serif;display:fl
     res.json({ feed, memberCount: db.users.length });
   });
 
-  // Favorites & History
   app.post('/api/user/favorites', requireAuth, (req: AuthenticatedRequest, res: Response) => {
     const itemType = req.body?.itemType;
     const itemId = typeof req.body?.itemId === 'string' ? req.body.itemId : '';

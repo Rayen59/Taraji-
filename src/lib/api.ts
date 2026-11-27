@@ -194,6 +194,66 @@ export const api = {
   deleteLive: (id: string) =>
     apiRequest<{ ok: boolean }>(`/api/lives/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
+  joinLive: (id: string) =>
+    apiRequest<{ participants: LiveRoom['participants']; myUserId: string }>(
+      `/api/lives/${encodeURIComponent(id)}/join`,
+      { method: 'POST' }
+    ),
+
+  leaveLive: (id: string, guestUserId?: string) =>
+    apiRequest<{ ok: boolean }>(`/api/lives/${encodeURIComponent(id)}/leave`, {
+      method: 'POST',
+      body: JSON.stringify({ guestUserId }),
+    }),
+
+  raiseLiveHand: (id: string, raised: boolean) =>
+    apiRequest<{ participants: LiveRoom['participants'] }>(
+      `/api/lives/${encodeURIComponent(id)}/hand`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ raised }),
+      }
+    ),
+
+  sendLiveChat: (id: string, text: string) =>
+    apiRequest<{ message: LiveRoom['messages'][number] }>(
+      `/api/lives/${encodeURIComponent(id)}/chat`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ text }),
+      }
+    ),
+
+  adminSetLiveMic: (id: string, targetUserId: string, micEnabled: boolean) =>
+    apiRequest<{ participants: LiveRoom['participants'] }>(
+      `/api/lives/${encodeURIComponent(id)}/admin/mic`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ targetUserId, micEnabled }),
+      }
+    ),
+
+  adminHandleLiveHand: (id: string, targetUserId: string, accept: boolean) =>
+    apiRequest<{ participants: LiveRoom['participants'] }>(
+      `/api/lives/${encodeURIComponent(id)}/admin/hand`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ targetUserId, accept }),
+      }
+    ),
+
+  adminMuteAllLive: (id: string) =>
+    apiRequest<{ participants: LiveRoom['participants'] }>(
+      `/api/lives/${encodeURIComponent(id)}/admin/mute-all`,
+      { method: 'POST' }
+    ),
+
+  adminUnmuteAllLive: (id: string) =>
+    apiRequest<{ participants: LiveRoom['participants'] }>(
+      `/api/lives/${encodeURIComponent(id)}/admin/unmute-all`,
+      { method: 'POST' }
+    ),
+
   getArchives: () => apiRequest<{ archives: ArchiveItem[] }>('/api/archives'),
 
   createArchive: (formData: FormData) =>

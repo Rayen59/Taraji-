@@ -24,57 +24,74 @@ interface LiveRoomPanelProps {
   onOpenAuth: () => void;
 }
 
+function int16ToBase64(int16: Int16Array): string {
+  const bytes = new Uint8Array(int16.buffer, int16.byteOffset, int16.byteLength);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
+function base64ToFloat32(base64: string): Float32Array {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  const int16 = new Int16Array(bytes.buffer);
+  const float32 = new Float32Array(int16.length);
+  for (let i = 0; i < int16.length; i++) {
+    float32[i] = int16[i] / 32768;
+  }
+  return float32;
+}
+
 export function LiveRoomPanel({ lives, user, onRefresh, onOpenAuth }: LiveRoomPanelProps) {
   const [joinedLiveId, setJoinedLiveId] = useState<string | null>(null);
+  const [guestUserId, setGuestUserId] = useState<string | null>(null);
   const [chatInput, setChatInput] = useState('');
+  const [actionError, setActionError] = useState('');
   const [createOpen, setCreateOpen] = useState(false);
   const [newTitle, setNewTitle] = useState('');
   const [newDesc, setNewDesc] = useState('');
   const [newAmbiance, setNewAmbiance] = useState(true);
   const [creating, setCreating] = useState(false);
 
-  // Real microphone streaming & Stadium ambiance Web Audio engine
+  // Real-time Web Audio PCM capture & playback
   const [micStreamActive, setMicStreamActive] = useState(false);
   const [micPermissionError, setMicPermissionError] = useState('');
   const [ambiancePlaying, setAmbiancePlaying] = useState(false);
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const [speakerMuted, setSpeakerMuted] = useState(false);
+
   const micStreamRef = useRef<MediaStream | null>(null);
-  const audioCtxRef = useRef<AudioContext | null>(null);
+  const captureCtxRef = useRef<AudioContext | null>(null);
+  const processorRef = useRef<ScriptProcessorNode | null>(null);
+  const playbackCtxRef = useRef<AudioContext | null>(null);
+  const nextPlayTimeRef = useRef<number>(0);
+
+  const ambianceCtxRef = useRef<AudioContext | null>(null);
   const ambianceTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const myClientId = realtime.getClientId();
 
   const isAdmin = user?.role === 'ADMIN';
   const activeLives = lives.filter((l) => l.isActive);
   const currentLive = lives.find((l) => l.id === joinedLiveId) || null;
-  const myParticipant = currentLive?.participants.find(
-    (p) => (myClientId && p.clientId === myClientId) || (user && p.userId === user.id)
-  );
+  const effectiveUserId = user?.id || guestUserId;
+
+  const myParticipant = currentLive?.participants.find((p) => p.userId === effectiveUserId);
   const myMicAllowed = Boolean(myParticipant?.micEnabled);
   const myHandRaised = Boolean(myParticipant?.handRaised);
   const raisedHands = currentLive?.participants.filter((p) => p.handRaised) || [];
 
-  // Join/Leave room lifecycle
-  const joinLive = (liveId: string) => {
-    setJoinedLiveId(liveId);
-    setMicPermissionError('');
-    realtime.send('live:join', { liveId });
-  };
-
-  const leaveLive = () => {
-    stopMicrophone();
-    stopAmbianceAudio();
-    if (joinedLiveId) {
-      realtime.send('live:leave', { liveId: joinedLiveId });
-    }
-    setJoinedLiveId(null);
-  };
-
-  // Stop local microphone cleanly
   const stopMicrophone = () => {
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-      mediaRecorderRef.current.stop();
+    if (processorRef.current) {
+      processorRef.current.disconnect();
+      processorRef.current = null;
     }
-    mediaRecorderRef.current = null;
+    if (captureCtxRef.current) {
+      captureCtxRef.current.close().catch(() => {});
+      captureCtxRef.current = null;
+    }
     if (micStreamRef.current) {
       for (const track of micStreamRef.current.getTracks()) {
         track.stop();
@@ -84,7 +101,47 @@ export function LiveRoomPanel({ lives, user, onRefresh, onOpenAuth }: LiveRoomPa
     setMicStreamActive(false);
   };
 
-  // Start/Stop real microphone streaming automatically when server grants/revokes micEnabled
+  const stopAmbianceAudio = () => {
+    if (ambianceTimerRef.current) {
+      clearInterval(ambianceTimerRef.current);
+      ambianceTimerRef.current = null;
+    }
+    if (ambianceCtxRef.current) {
+      ambianceCtxRef.current.close().catch(() => {});
+      ambianceCtxRef.current = null;
+    }
+    setAmbiancePlaying(false);
+  };
+
+  const joinLive = async (liveId: string) => {
+    setActionError('');
+    setMicPermissionError('');
+    setJoinedLiveId(liveId);
+    try {
+      const res = await api.joinLive(liveId);
+      if (!user && res.myUserId) {
+        setGuestUserId(res.myUserId);
+      }
+      realtime.send('live:join', { liveId });
+      await onRefresh();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Impossible de rejoindre le Live.');
+    }
+  };
+
+  const leaveLive = async () => {
+    stopMicrophone();
+    stopAmbianceAudio();
+    const leavingId = joinedLiveId;
+    setJoinedLiveId(null);
+    if (leavingId) {
+      realtime.send('live:leave', { liveId: leavingId });
+      await api.leaveLive(leavingId, guestUserId || undefined).catch(() => {});
+      await onRefresh();
+    }
+  };
+
+  // Automatically start/stop live microphone PCM capture when admin opens/closes mic
   useEffect(() => {
     if (!joinedLiveId || !user || !myMicAllowed) {
       stopMicrophone();
@@ -92,77 +149,105 @@ export function LiveRoomPanel({ lives, user, onRefresh, onOpenAuth }: LiveRoomPa
     }
 
     let cancelled = false;
-    const startMic = async () => {
-      if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+    const startPcmCapture = async () => {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        setMicPermissionError("Votre navigateur ne supporte pas l'accès au micro.");
         return;
       }
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
         if (cancelled) {
           for (const t of stream.getTracks()) t.stop();
           return;
         }
         micStreamRef.current = stream;
-        const recorder = new MediaRecorder(stream);
-        mediaRecorderRef.current = recorder;
 
-        recorder.ondataavailable = (evt) => {
-          if (evt.data.size > 0 && joinedLiveId) {
-            const reader = new FileReader();
-            reader.onloadend = () => {
-              if (typeof reader.result === 'string') {
-                realtime.send('live:audio_chunk', {
-                  liveId: joinedLiveId,
-                  data: reader.result,
-                });
-              }
-            };
-            reader.readAsDataURL(evt.data);
+        const AudioContextCtor =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        const ctx = new AudioContextCtor({ sampleRate: 16000 });
+        captureCtxRef.current = ctx;
+
+        const source = ctx.createMediaStreamSource(stream);
+        const processor = ctx.createScriptProcessor(4096, 1, 1);
+        processorRef.current = processor;
+
+        processor.onaudioprocess = (event) => {
+          if (cancelled || !joinedLiveId) return;
+          const input = event.inputBuffer.getChannelData(0);
+          const int16 = new Int16Array(input.length);
+          for (let i = 0; i < input.length; i++) {
+            const clamped = Math.max(-1, Math.min(1, input[i]));
+            int16[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
           }
+          realtime.send('live:audio_pcm', {
+            liveId: joinedLiveId,
+            sampleRate: ctx.sampleRate,
+            pcm: int16ToBase64(int16),
+          });
         };
-        recorder.start(700);
+
+        source.connect(processor);
+        processor.connect(ctx.destination);
         setMicStreamActive(true);
         setMicPermissionError('');
       } catch {
-        setMicPermissionError('Micro autorisé par l’admin (activez le micro dans votre navigateur pour parler).');
+        setMicPermissionError(
+          'Micro autorisé par l’admin : autorisez l’accès au micro dans votre navigateur pour parler.'
+        );
       }
     };
 
-    startMic();
+    startPcmCapture();
     return () => {
       cancelled = true;
       stopMicrophone();
     };
   }, [joinedLiveId, myMicAllowed, user]);
 
-  // Listen for incoming audio chunks from unmuted speakers
+  // Listen for incoming PCM audio frames from unmuted speakers
   useEffect(() => {
-    const off = realtime.on('live:audio_chunk', (payload) => {
-      const data = payload as { liveId?: string; data?: string };
-      if (!data.data || data.liveId !== joinedLiveId) return;
+    const off = realtime.on('live:audio_pcm', (payload) => {
+      if (speakerMuted || !joinedLiveId) return;
+      const data = payload as { liveId?: string; pcm?: string; sampleRate?: number };
+      if (!data?.pcm || data.liveId !== joinedLiveId) return;
+
       try {
-        const audio = new Audio(data.data);
-        audio.volume = 0.85;
-        audio.play().catch(() => {});
+        if (!playbackCtxRef.current) {
+          const AudioContextCtor =
+            window.AudioContext ||
+            (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+          playbackCtxRef.current = new AudioContextCtor();
+        }
+        const ctx = playbackCtxRef.current;
+        if (ctx.state === 'suspended') {
+          ctx.resume().catch(() => {});
+        }
+        const float32 = base64ToFloat32(data.pcm);
+        const sampleRate = typeof data.sampleRate === 'number' ? data.sampleRate : 16000;
+        const audioBuffer = ctx.createBuffer(1, float32.length, sampleRate);
+        audioBuffer.copyToChannel(new Float32Array(float32), 0);
+
+        const src = ctx.createBufferSource();
+        src.buffer = audioBuffer;
+        src.connect(ctx.destination);
+
+        const now = ctx.currentTime;
+        const startTime = Math.max(now + 0.02, nextPlayTimeRef.current);
+        src.start(startTime);
+        nextPlayTimeRef.current = startTime + audioBuffer.duration;
       } catch {
-        // ignore browser autoplay restriction
+        // ignore audio decode glitches
       }
     });
     return off;
-  }, [joinedLiveId]);
-
-  // Synthesized Web Audio "Ambiance Stade TARAJI" (deep stadium drum rhythm & warm crowd noise)
-  const stopAmbianceAudio = () => {
-    if (ambianceTimerRef.current) {
-      clearInterval(ambianceTimerRef.current);
-      ambianceTimerRef.current = null;
-    }
-    if (audioCtxRef.current) {
-      audioCtxRef.current.close().catch(() => {});
-      audioCtxRef.current = null;
-    }
-    setAmbiancePlaying(false);
-  };
+  }, [joinedLiveId, speakerMuted]);
 
   const toggleAmbianceAudio = () => {
     if (ambiancePlaying) {
@@ -174,9 +259,8 @@ export function LiveRoomPanel({ lives, user, onRefresh, onOpenAuth }: LiveRoomPa
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       const ctx = new AudioContextCtor();
-      audioCtxRef.current = ctx;
+      ambianceCtxRef.current = ctx;
 
-      // Soft warm stadium crowd bed
       const bufferSize = ctx.sampleRate * 2;
       const noiseBuffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
       const output = noiseBuffer.getChannelData(0);
@@ -202,7 +286,6 @@ export function LiveRoomPanel({ lives, user, onRefresh, onOpenAuth }: LiveRoomPa
       crowdGain.connect(ctx.destination);
       crowdSource.start();
 
-      // Stadium Darbouka / Drum beat pulse ("Taraji" cadence)
       const playBeat = (accent: boolean) => {
         const osc = ctx.createOscillator();
         const gain = ctx.createGain();
@@ -233,12 +316,16 @@ export function LiveRoomPanel({ lives, user, onRefresh, onOpenAuth }: LiveRoomPa
     return () => {
       stopMicrophone();
       stopAmbianceAudio();
+      if (playbackCtxRef.current) {
+        playbackCtxRef.current.close().catch(() => {});
+      }
     };
   }, []);
 
   const handleCreateLive = async (e: FormEvent) => {
     e.preventDefault();
     setCreating(true);
+    setActionError('');
     try {
       const res = await api.createLive({
         title: newTitle,
@@ -249,40 +336,79 @@ export function LiveRoomPanel({ lives, user, onRefresh, onOpenAuth }: LiveRoomPa
       setNewTitle('');
       setNewDesc('');
       await onRefresh();
-      joinLive(res.live.id);
+      await joinLive(res.live.id);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Erreur création du Live.');
     } finally {
       setCreating(false);
     }
   };
 
   const handleDeleteLive = async (id: string) => {
-    if (joinedLiveId === id) leaveLive();
+    if (joinedLiveId === id) await leaveLive();
     await api.deleteLive(id);
     await onRefresh();
   };
 
-  const handleToggleRaiseHand = () => {
+  const handleToggleRaiseHand = async () => {
     if (!user) {
       onOpenAuth();
       return;
     }
     if (!joinedLiveId) return;
-    realtime.send('live:raise_hand', { liveId: joinedLiveId, raised: !myHandRaised });
+    setActionError('');
+    try {
+      await api.raiseLiveHand(joinedLiveId, !myHandRaised);
+      await onRefresh();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Erreur demande de parole.');
+    }
   };
 
-  const handleSendChat = (e: FormEvent) => {
+  const handleSendChat = async (e: FormEvent) => {
     e.preventDefault();
     if (!user) {
       onOpenAuth();
       return;
     }
     if (!joinedLiveId || !chatInput.trim()) return;
-    realtime.send('live:chat', { liveId: joinedLiveId, text: chatInput.trim() });
-    setChatInput('');
+    setActionError('');
+    try {
+      const text = chatInput.trim();
+      setChatInput('');
+      await api.sendLiveChat(joinedLiveId, text);
+      await onRefresh();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Erreur envoi message.');
+    }
+  };
+
+  const handleAdminMic = async (targetUserId: string, micEnabled: boolean) => {
+    if (!currentLive) return;
+    await api.adminSetLiveMic(currentLive.id, targetUserId, micEnabled);
+    await onRefresh();
+  };
+
+  const handleAdminHand = async (targetUserId: string, accept: boolean) => {
+    if (!currentLive) return;
+    await api.adminHandleLiveHand(currentLive.id, targetUserId, accept);
+    await onRefresh();
+  };
+
+  const handleMuteAll = async () => {
+    if (!currentLive) return;
+    await api.adminMuteAllLive(currentLive.id);
+    await onRefresh();
+  };
+
+  const handleUnmuteAll = async () => {
+    if (!currentLive) return;
+    await api.adminUnmuteAllLive(currentLive.id);
+    await onRefresh();
   };
 
   return (
-    <div className="mt-12 pt-10 border-t border-white/15">
+    <div className="mt-12 pt-10 border-t border-white/15 min-w-0">
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 mb-6">
         <div>
           <p className="text-xs font-extrabold tracking-widest text-[#FFD700] mb-1.5">
@@ -305,7 +431,12 @@ export function LiveRoomPanel({ lives, user, onRefresh, onOpenAuth }: LiveRoomPa
         )}
       </div>
 
-      {/* Live Room Cards when not inside a specific room, or switcher */}
+      {actionError && (
+        <div className="mb-4 p-3 bg-[#E30613]/15 border border-[#E30613]/50 rounded-md text-xs font-bold text-red-200">
+          {actionError}
+        </div>
+      )}
+
       {activeLives.length === 0 ? (
         <div className="p-8 bg-black border border-white/10 rounded-lg text-center">
           <Radio className="w-8 h-8 text-[#FFD700] mx-auto mb-2.5" aria-hidden="true" />
@@ -325,19 +456,19 @@ export function LiveRoomPanel({ lives, user, onRefresh, onOpenAuth }: LiveRoomPa
             return (
               <div
                 key={live.id}
-                className={`p-5 rounded-lg border transition-colors ${
+                className={`p-5 rounded-lg border transition-colors min-w-0 ${
                   isJoined
                     ? 'bg-gradient-to-br from-neutral-950 via-black to-[#1a0507] border-[#FFD700]'
                     : 'bg-black border-white/15 hover:border-[#FFD700]/60'
                 }`}
               >
                 <div className="flex items-start justify-between gap-4">
-                  <div>
-                    <div className="text-xs font-extrabold text-[#E30613] mb-1">
+                  <div className="min-w-0">
+                    <div className="text-xs font-extrabold text-[#E30613] mb-1 tabular-nums">
                       EN DIRECT · {live.participants.length} connecté
                       {live.participants.length > 1 ? 's' : ''}
                     </div>
-                    <h4 className="font-display text-2xl font-black text-white mb-1">
+                    <h4 className="font-display text-2xl font-black text-white mb-1 truncate">
                       {live.title}
                     </h4>
                     <p className="text-xs text-neutral-300">{live.description}</p>
@@ -379,13 +510,11 @@ export function LiveRoomPanel({ lives, user, onRefresh, onOpenAuth }: LiveRoomPa
         </div>
       )}
 
-      {/* Joined Live Room Workspace */}
       {currentLive && (
         <div className="bg-black border-2 border-[#FFD700]/70 rounded-xl overflow-hidden shadow-[0_0_40px_rgba(227,6,19,0.18)]">
-          {/* Taraji Stadium Ambiance Header */}
           <div className="p-5 sm:p-6 bg-gradient-to-r from-[#E30613]/25 via-black to-[#FFD700]/20 border-b border-white/15 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-            <div className="flex items-center gap-4">
-              <div className="flex items-end gap-1 h-8 px-2.5 py-1.5 bg-black/80 border border-[#FFD700]/40 rounded-md">
+            <div className="flex items-center gap-4 min-w-0">
+              <div className="flex items-end gap-1 h-8 px-2.5 py-1.5 bg-black/80 border border-[#FFD700]/40 rounded-md shrink-0">
                 <span className="w-1.5 h-full bg-[#FFD700] rounded-xs eq-bar" />
                 <span
                   className="w-1.5 h-full bg-[#E30613] rounded-xs eq-bar"
@@ -400,18 +529,40 @@ export function LiveRoomPanel({ lives, user, onRefresh, onOpenAuth }: LiveRoomPa
                   style={{ animationDelay: '0.45s' }}
                 />
               </div>
-              <div>
+              <div className="min-w-0">
                 <div className="text-xs font-extrabold text-[#FFD700]">
                   AMBIANCE TARAJI EN DIRECT
                 </div>
-                <h4 className="font-display text-2xl sm:text-3xl font-black text-white">
+                <h4 className="font-display text-2xl sm:text-3xl font-black text-white truncate">
                   {currentLive.title}
                 </h4>
               </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5">
-              {/* Stadium Ambiance Audio Toggle */}
+              <button
+                type="button"
+                onClick={() => {
+                  if (playbackCtxRef.current?.state === 'suspended') {
+                    playbackCtxRef.current.resume().catch(() => {});
+                  }
+                  setSpeakerMuted((prev) => !prev);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-extrabold bg-black text-neutral-200 border border-white/20 rounded-md hover:border-[#FFD700] cursor-pointer"
+              >
+                {speakerMuted ? (
+                  <>
+                    <VolumeX className="w-4 h-4 text-[#E30613]" />
+                    <span>Son coupé</span>
+                  </>
+                ) : (
+                  <>
+                    <Volume2 className="w-4 h-4 text-[#FFD700]" />
+                    <span>Écoute active</span>
+                  </>
+                )}
+              </button>
+
               {currentLive.ambianceEnabled && (
                 <button
                   type="button"
@@ -430,13 +581,12 @@ export function LiveRoomPanel({ lives, user, onRefresh, onOpenAuth }: LiveRoomPa
                   ) : (
                     <>
                       <VolumeX className="w-4 h-4" />
-                      <span>Activer ambiance stade</span>
+                      <span>Ambiance stade</span>
                     </>
                   )}
                 </button>
               )}
 
-              {/* User Microphone Status & Raise Hand Control */}
               {!user ? (
                 <button
                   type="button"
@@ -495,7 +645,6 @@ export function LiveRoomPanel({ lives, user, onRefresh, onOpenAuth }: LiveRoomPa
             </div>
           )}
 
-          {/* Admin Mass Moderation Bar */}
           {isAdmin && (
             <div className="px-6 py-4 bg-neutral-950 border-b border-white/15 flex flex-wrap items-center justify-between gap-4">
               <div className="text-xs font-extrabold text-[#FFD700]">
@@ -504,7 +653,7 @@ export function LiveRoomPanel({ lives, user, onRefresh, onOpenAuth }: LiveRoomPa
               <div className="flex flex-wrap items-center gap-2.5">
                 <button
                   type="button"
-                  onClick={() => realtime.send('admin:mute_all', { liveId: currentLive.id })}
+                  onClick={handleMuteAll}
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-extrabold bg-[#E30613] text-white rounded-md hover:bg-red-700 cursor-pointer"
                 >
                   <MicOff className="w-3.5 h-3.5" />
@@ -512,7 +661,7 @@ export function LiveRoomPanel({ lives, user, onRefresh, onOpenAuth }: LiveRoomPa
                 </button>
                 <button
                   type="button"
-                  onClick={() => realtime.send('admin:unmute_all', { liveId: currentLive.id })}
+                  onClick={handleUnmuteAll}
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-extrabold bg-[#FFD700] text-black rounded-md hover:bg-yellow-300 cursor-pointer"
                 >
                   <Mic className="w-3.5 h-3.5" />
@@ -522,10 +671,8 @@ export function LiveRoomPanel({ lives, user, onRefresh, onOpenAuth }: LiveRoomPa
             </div>
           )}
 
-          {/* Body Grid: Participants + Hand Raises + Live Chat */}
           <div className="grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-white/10">
-            {/* Left: Participants & Hand Raises */}
-            <div className="lg:col-span-5 p-5 space-y-5">
+            <div className="lg:col-span-5 p-5 space-y-5 min-w-0">
               {isAdmin && raisedHands.length > 0 && (
                 <div className="p-4 bg-[#FFD700]/10 border border-[#FFD700]/50 rounded-lg">
                   <div className="text-xs font-extrabold text-[#FFD700] mb-3 flex items-center gap-1.5">
@@ -535,19 +682,14 @@ export function LiveRoomPanel({ lives, user, onRefresh, onOpenAuth }: LiveRoomPa
                   <ul className="space-y-2">
                     {raisedHands.map((p) => (
                       <li
-                        key={p.clientId}
+                        key={p.userId}
                         className="flex items-center justify-between gap-2 p-2.5 bg-black border border-white/10 rounded-md"
                       >
                         <span className="text-sm font-bold text-white truncate">{p.name}</span>
                         <div className="flex items-center gap-1.5 shrink-0">
                           <button
                             type="button"
-                            onClick={() =>
-                              realtime.send('admin:accept_hand', {
-                                liveId: currentLive.id,
-                                targetClientId: p.clientId,
-                              })
-                            }
+                            onClick={() => handleAdminHand(p.userId, true)}
                             className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-extrabold bg-[#FFD700] text-black rounded cursor-pointer"
                           >
                             <Check className="w-3.5 h-3.5" />
@@ -555,12 +697,8 @@ export function LiveRoomPanel({ lives, user, onRefresh, onOpenAuth }: LiveRoomPa
                           </button>
                           <button
                             type="button"
-                            onClick={() =>
-                              realtime.send('admin:reject_hand', {
-                                liveId: currentLive.id,
-                                targetClientId: p.clientId,
-                              })
-                            }
+                            onClick={() => handleAdminHand(p.userId, false)}
+                            aria-label="Refuser"
                             className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-extrabold bg-neutral-800 text-neutral-200 rounded hover:bg-[#E30613] cursor-pointer"
                           >
                             <X className="w-3.5 h-3.5" />
@@ -580,7 +718,7 @@ export function LiveRoomPanel({ lives, user, onRefresh, onOpenAuth }: LiveRoomPa
                 <ul className="space-y-2 max-h-72 overflow-y-auto">
                   {currentLive.participants.map((p) => (
                     <li
-                      key={p.clientId}
+                      key={p.userId}
                       className="p-3 bg-neutral-950 border border-white/10 rounded-md flex items-center justify-between gap-3"
                     >
                       <div className="min-w-0">
@@ -606,13 +744,7 @@ export function LiveRoomPanel({ lives, user, onRefresh, onOpenAuth }: LiveRoomPa
                         {isAdmin && !p.isGuest && p.role !== 'ADMIN' ? (
                           <button
                             type="button"
-                            onClick={() =>
-                              realtime.send('admin:set_user_mic', {
-                                liveId: currentLive.id,
-                                targetClientId: p.clientId,
-                                micEnabled: !p.micEnabled,
-                              })
-                            }
+                            onClick={() => handleAdminMic(p.userId, !p.micEnabled)}
                             className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-extrabold rounded cursor-pointer ${
                               p.micEnabled
                                 ? 'bg-[#E30613] text-white'
@@ -643,8 +775,7 @@ export function LiveRoomPanel({ lives, user, onRefresh, onOpenAuth }: LiveRoomPa
               </div>
             </div>
 
-            {/* Right: Instant Live Chat */}
-            <div className="lg:col-span-7 p-5 flex flex-col justify-between min-h-[320px]">
+            <div className="lg:col-span-7 p-5 flex flex-col justify-between min-h-[320px] min-w-0">
               <div>
                 <h5 className="text-xs font-extrabold text-neutral-400 mb-3">
                   Discussion instantanée du Live
@@ -680,11 +811,11 @@ export function LiveRoomPanel({ lives, user, onRefresh, onOpenAuth }: LiveRoomPa
                       ? 'Écrire en direct aux supporters...'
                       : 'Connectez-vous pour écrire dans le Live...'
                   }
-                  className="flex-1 px-3.5 py-2.5 bg-neutral-950 border border-white/15 rounded-md text-sm text-white placeholder-neutral-500 focus:outline-none focus:border-[#FFD700]"
+                  className="flex-1 min-w-0 px-3.5 py-2.5 bg-neutral-950 border border-white/15 rounded-md text-sm text-white placeholder-neutral-500 focus:outline-none focus:border-[#FFD700]"
                 />
                 <button
                   type="submit"
-                  className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-extrabold bg-[#FFD700] text-black rounded-md hover:bg-yellow-300 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-extrabold bg-[#FFD700] text-black rounded-md hover:bg-yellow-300 shrink-0 cursor-pointer"
                 >
                   <Send className="w-4 h-4" />
                   <span>Envoyer</span>
@@ -695,7 +826,6 @@ export function LiveRoomPanel({ lives, user, onRefresh, onOpenAuth }: LiveRoomPa
         </div>
       )}
 
-      {/* Admin Create Live Modal */}
       {createOpen && isAdmin && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 backdrop-blur-sm p-4"

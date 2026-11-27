@@ -63,6 +63,18 @@ export interface TickerConfig {
   direction: 'left' | 'right';
 }
 
+export interface StoredLiveParticipant {
+  clientId: string;
+  liveId: string;
+  userId: string;
+  name: string;
+  role: UserRole;
+  isGuest: boolean;
+  micEnabled: boolean;
+  handRaised: boolean;
+  joinedAt: string;
+}
+
 export interface StoredLiveRoom {
   id: string;
   title: string;
@@ -117,6 +129,7 @@ export interface TarajiDatabase {
   news: StoredNewsArticle[];
   matches: StoredMatch[];
   lives: StoredLiveRoom[];
+  liveParticipants: StoredLiveParticipant[];
   liveMessages: StoredLiveMessage[];
   ticker: TickerConfig;
   archives: StoredArchive[];
@@ -156,6 +169,7 @@ function createInitialDatabase(): TarajiDatabase {
     news: [],
     matches: [],
     lives: [],
+    liveParticipants: [],
     liveMessages: [],
     ticker: { ...DEFAULT_TICKER },
     archives: [],
@@ -192,6 +206,7 @@ export function loadDb(): TarajiDatabase {
           }))
         : [],
       lives: Array.isArray(parsed.lives) ? parsed.lives : [],
+      liveParticipants: Array.isArray(parsed.liveParticipants) ? parsed.liveParticipants : [],
       liveMessages: Array.isArray(parsed.liveMessages) ? parsed.liveMessages : [],
       ticker:
         parsed.ticker && typeof parsed.ticker.text === 'string'

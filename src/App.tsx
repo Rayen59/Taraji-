@@ -66,25 +66,32 @@ export default function App() {
       const [statsRes, newsRes, matchesRes, livesRes, tickerRes, archivesRes, feedRes] = results;
 
       if (statsRes.status === 'fulfilled' && statsRes.value && typeof statsRes.value.memberCount === 'number') {
-        setStats(statsRes.value);
+        const next = statsRes.value;
+        setStats((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
       }
       if (newsRes.status === 'fulfilled' && Array.isArray(newsRes.value?.articles)) {
-        setArticles(newsRes.value.articles);
+        const next = newsRes.value.articles;
+        setArticles((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
       }
       if (matchesRes.status === 'fulfilled' && Array.isArray(matchesRes.value?.matches)) {
-        setMatches(matchesRes.value.matches);
+        const next = matchesRes.value.matches;
+        setMatches((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
       }
       if (livesRes.status === 'fulfilled' && Array.isArray(livesRes.value?.lives)) {
-        setLives(livesRes.value.lives);
+        const next = livesRes.value.lives;
+        setLives((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
       }
       if (tickerRes.status === 'fulfilled' && tickerRes.value?.ticker && typeof tickerRes.value.ticker.text === 'string') {
-        setTicker(tickerRes.value.ticker);
+        const next = tickerRes.value.ticker;
+        setTicker((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
       }
       if (archivesRes.status === 'fulfilled' && Array.isArray(archivesRes.value?.archives)) {
-        setArchives(archivesRes.value.archives);
+        const next = archivesRes.value.archives;
+        setArchives((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
       }
       if (feedRes.status === 'fulfilled' && Array.isArray(feedRes.value?.feed)) {
-        setCommunityFeed(feedRes.value.feed);
+        const next = feedRes.value.feed;
+        setCommunityFeed((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
       }
     } finally {
       setLoading(false);
@@ -248,7 +255,7 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen flex flex-col bg-black text-white">
+    <div className="min-h-screen w-full max-w-full overflow-x-clip flex flex-col bg-black text-white">
       <Navbar
         activeSection={activeSection}
         onNavigate={handleNavigate}

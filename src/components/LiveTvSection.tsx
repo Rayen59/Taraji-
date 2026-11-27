@@ -70,7 +70,7 @@ export function LiveTvSection({
     } else {
       setAdminMatches([]);
     }
-  }, [isAdmin, matches]);
+  }, [isAdmin, matches.length]);
 
   const activeMatch = matches.find((m) => m.id === activeMatchId) || null;
   const featuredLiveMatch =

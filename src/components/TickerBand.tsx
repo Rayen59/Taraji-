@@ -56,16 +56,16 @@ export function TickerBand({ ticker, isAdmin, onUpdated }: TickerBandProps) {
   }
 
   return (
-    <div className="mb-10">
+    <div className="mb-10 w-full max-w-full min-w-0 overflow-hidden">
       {/* Live Scrolling Ticker Band */}
       {ticker.enabled ? (
-        <div className="relative flex items-center bg-black border-y-2 border-[#FFD700] overflow-hidden rounded-md shadow-[0_0_24px_rgba(255,215,0,0.12)]">
+        <div className="relative w-full max-w-full min-w-0 flex items-center bg-black border-y-2 border-[#FFD700] overflow-hidden rounded-md shadow-[0_0_24px_rgba(255,215,0,0.12)]">
           <div className="z-10 shrink-0 px-4 py-2.5 bg-[#E30613] text-white font-display text-sm sm:text-base font-black tracking-wider">
             TARAJI DIRECT
           </div>
 
           <div
-            className="flex-1 overflow-hidden whitespace-nowrap py-2.5"
+            className="flex-1 min-w-0 overflow-hidden whitespace-nowrap py-2.5"
             style={{ '--ticker-duration': `${ticker.speedSeconds}s` } as CSSProperties}
           >
             <div

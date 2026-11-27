@@ -6,20 +6,8 @@ import {
   SESSION_COOKIE_NAME,
   verifySessionToken,
   type AuthPayload,
-  type UserRole,
 } from './security.ts';
-import { loadDb, saveDb } from './store.ts';
-
-export interface LiveParticipant {
-  clientId: string;
-  userId: string;
-  name: string;
-  role: UserRole;
-  isGuest: boolean;
-  micEnabled: boolean;
-  handRaised: boolean;
-  joinedAt: string;
-}
+import { loadDb, saveDb, type StoredLiveParticipant } from './store.ts';
 
 interface ClientConnection {
   clientId: string;
@@ -29,8 +17,6 @@ interface ClientConnection {
 }
 
 const clients = new Map<string, ClientConnection>();
-// Map<liveId, Map<clientId, LiveParticipant>>
-const liveRoomsParticipants = new Map<string, Map<string, LiveParticipant>>();
 
 function sendJson(ws: WebSocket, event: string, payload: unknown): void {
   if (ws.readyState === WebSocket.OPEN) {
@@ -47,9 +33,9 @@ export function broadcastEvent(event: string, payload: unknown): void {
   }
 }
 
-function getRoomParticipantsArray(liveId: string): LiveParticipant[] {
-  const map = liveRoomsParticipants.get(liveId);
-  return map ? Array.from(map.values()) : [];
+export function getRoomParticipantsArray(liveId: string): StoredLiveParticipant[] {
+  const db = loadDb();
+  return db.liveParticipants.filter((p) => p.liveId === liveId);
 }
 
 export function broadcastLivePresence(liveId: string): void {
@@ -59,14 +45,16 @@ export function broadcastLivePresence(liveId: string): void {
 
 function leaveCurrentRoom(conn: ClientConnection): void {
   if (!conn.liveId) return;
-  const roomMap = liveRoomsParticipants.get(conn.liveId);
-  if (roomMap) {
-    roomMap.delete(conn.clientId);
-    const oldLiveId = conn.liveId;
-    conn.liveId = null;
+  const oldLiveId = conn.liveId;
+  conn.liveId = null;
+  const db = loadDb();
+  const before = db.liveParticipants.length;
+  db.liveParticipants = db.liveParticipants.filter(
+    (p) => !(p.liveId === oldLiveId && p.clientId === conn.clientId)
+  );
+  if (db.liveParticipants.length !== before) {
+    saveDb(db);
     broadcastLivePresence(oldLiveId);
-  } else {
-    conn.liveId = null;
   }
 }
 
@@ -98,7 +86,7 @@ export function getPublicLivesPayload() {
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
     .map((live) => ({
       ...live,
-      participants: getRoomParticipantsArray(live.id),
+      participants: db.liveParticipants.filter((p) => p.liveId === live.id),
       messages: db.liveMessages.filter((m) => m.liveId === live.id).slice(-50),
     }));
 }
@@ -162,19 +150,6 @@ export function setupRealtimeServer(server: HttpServer): void {
         } else {
           conn.auth = null;
         }
-        // Update participant identity if currently in a live room
-        if (conn.liveId) {
-          const roomMap = liveRoomsParticipants.get(conn.liveId);
-          const existing = roomMap?.get(conn.clientId);
-          if (existing && conn.auth) {
-            existing.userId = conn.auth.userId;
-            existing.name = conn.auth.name;
-            existing.role = conn.auth.role;
-            existing.isGuest = false;
-            existing.micEnabled = conn.auth.role === 'ADMIN';
-            broadcastLivePresence(conn.liveId);
-          }
-        }
         return;
       }
 
@@ -186,25 +161,25 @@ export function setupRealtimeServer(server: HttpServer): void {
 
         leaveCurrentRoom(conn);
         conn.liveId = liveId;
-        let roomMap = liveRoomsParticipants.get(liveId);
-        if (!roomMap) {
-          roomMap = new Map();
-          liveRoomsParticipants.set(liveId, roomMap);
-        }
 
         const isAdmin = conn.auth?.role === 'ADMIN';
-        const participant: LiveParticipant = {
+        const userId = conn.auth?.userId || `guest-${conn.clientId.slice(0, 6)}`;
+        // Remove previous entry for same authenticated user in this live room
+        currentDb.liveParticipants = currentDb.liveParticipants.filter(
+          (p) => !(p.liveId === liveId && (p.userId === userId || p.clientId === conn.clientId))
+        );
+        currentDb.liveParticipants.push({
           clientId: conn.clientId,
-          userId: conn.auth?.userId || `guest-${conn.clientId.slice(0, 6)}`,
+          liveId,
+          userId,
           name: conn.auth?.name || 'Supporter invité',
           role: conn.auth?.role || 'USER',
           isGuest: !conn.auth,
-          // By default, all non-admin users join with microphone CLOSED
           micEnabled: isAdmin ? true : !live.allMutedByDefault,
           handRaised: false,
           joinedAt: new Date().toISOString(),
-        };
-        roomMap.set(conn.clientId, participant);
+        });
+        saveDb(currentDb);
         broadcastLivePresence(liveId);
         return;
       }
@@ -214,56 +189,26 @@ export function setupRealtimeServer(server: HttpServer): void {
         return;
       }
 
-      if (event === 'live:raise_hand') {
+      if (event === 'live:audio_pcm') {
         if (!conn.auth || !conn.liveId) return;
-        const roomMap = liveRoomsParticipants.get(conn.liveId);
-        const participant = roomMap?.get(conn.clientId);
-        if (!participant || participant.isGuest) return;
-        participant.handRaised = Boolean(payload.raised);
-        broadcastLivePresence(conn.liveId);
-        return;
-      }
-
-      if (event === 'live:chat') {
-        if (!conn.auth || !conn.liveId) return;
-        const text = typeof payload.text === 'string' ? payload.text.trim().slice(0, 350) : '';
-        if (!text) return;
         const currentDb = loadDb();
-        const live = currentDb.lives.find((l) => l.id === conn.liveId && l.isActive);
-        if (!live) return;
-        const msg = {
-          id: `lmsg-${crypto.randomUUID().slice(0, 8)}`,
-          liveId: live.id,
-          userId: conn.auth.userId,
-          userName: conn.auth.name,
-          userRole: conn.auth.role,
-          text,
-          createdAt: new Date().toISOString(),
-        };
-        currentDb.liveMessages.push(msg);
-        if (currentDb.liveMessages.length > 250) {
-          currentDb.liveMessages = currentDb.liveMessages.slice(-200);
-        }
-        saveDb(currentDb);
-        broadcastEvent('live:chat_message', msg);
-        return;
-      }
-
-      if (event === 'live:audio_chunk') {
-        if (!conn.auth || !conn.liveId) return;
-        const roomMap = liveRoomsParticipants.get(conn.liveId);
-        const participant = roomMap?.get(conn.clientId);
-        // Server enforces mic permissions: muted users CANNOT broadcast audio
+        const participant = currentDb.liveParticipants.find(
+          (p) => p.liveId === conn.liveId && p.userId === conn.auth!.userId
+        );
+        // Server strictly verifies speaker permission
         if (!participant || !participant.micEnabled) return;
-        const audioData = typeof payload.data === 'string' ? payload.data : '';
-        if (!audioData || audioData.length > 180000) return;
+        const pcmBase64 = typeof payload.pcm === 'string' ? payload.pcm : '';
+        const sampleRate = typeof payload.sampleRate === 'number' ? payload.sampleRate : 16000;
+        if (!pcmBase64 || pcmBase64.length > 65000) return;
+
         const outMsg = JSON.stringify({
-          event: 'live:audio_chunk',
+          event: 'live:audio_pcm',
           payload: {
             liveId: conn.liveId,
-            senderClientId: conn.clientId,
+            senderUserId: conn.auth.userId,
             senderName: participant.name,
-            data: audioData,
+            sampleRate,
+            pcm: pcmBase64,
           },
         });
         for (const other of clients.values()) {
@@ -276,70 +221,6 @@ export function setupRealtimeServer(server: HttpServer): void {
           }
         }
         return;
-      }
-
-      // Admin-only real-time microphone moderation events
-      if (conn.auth?.role === 'ADMIN') {
-        const liveId = typeof payload.liveId === 'string' ? payload.liveId : conn.liveId || '';
-        const roomMap = liveRoomsParticipants.get(liveId);
-        if (!roomMap) return;
-
-        if (event === 'admin:set_user_mic') {
-          const targetClientId =
-            typeof payload.targetClientId === 'string' ? payload.targetClientId : '';
-          const target = roomMap.get(targetClientId);
-          if (!target || target.isGuest) return;
-          target.micEnabled = Boolean(payload.micEnabled);
-          if (target.micEnabled) {
-            target.handRaised = false;
-          }
-          broadcastLivePresence(liveId);
-          return;
-        }
-
-        if (event === 'admin:accept_hand') {
-          const targetClientId =
-            typeof payload.targetClientId === 'string' ? payload.targetClientId : '';
-          const target = roomMap.get(targetClientId);
-          if (!target || target.isGuest) return;
-          target.micEnabled = true;
-          target.handRaised = false;
-          broadcastLivePresence(liveId);
-          return;
-        }
-
-        if (event === 'admin:reject_hand') {
-          const targetClientId =
-            typeof payload.targetClientId === 'string' ? payload.targetClientId : '';
-          const target = roomMap.get(targetClientId);
-          if (!target) return;
-          target.handRaised = false;
-          target.micEnabled = false;
-          broadcastLivePresence(liveId);
-          return;
-        }
-
-        if (event === 'admin:mute_all') {
-          for (const participant of roomMap.values()) {
-            if (participant.role !== 'ADMIN') {
-              participant.micEnabled = false;
-              participant.handRaised = false;
-            }
-          }
-          broadcastLivePresence(liveId);
-          return;
-        }
-
-        if (event === 'admin:unmute_all') {
-          for (const participant of roomMap.values()) {
-            if (!participant.isGuest) {
-              participant.micEnabled = true;
-              participant.handRaised = false;
-            }
-          }
-          broadcastLivePresence(liveId);
-          return;
-        }
       }
     });
 
